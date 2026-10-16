@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/open-dingtalk/dingtalk-stream-sdk-go/card"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/open-dingtalk/dingtalk-stream-sdk-go/card"
 	"github.com/open-dingtalk/dingtalk-stream-sdk-go/chatbot"
 	"github.com/open-dingtalk/dingtalk-stream-sdk-go/handler"
 	"github.com/open-dingtalk/dingtalk-stream-sdk-go/logger"
@@ -28,20 +28,57 @@ import (
  * @Date 2023/3/22 14:23
  */
 
+// ConnectionState 是单个客户端的连接回执，不包含票据或原始帧。
+// Generation 在每次真正建立新连接时递增，同代断开后不再恢复；Sequence 在客户端内严格递增。
+// 回调在内部锁外执行，接收方应忽略不大于已接收 Sequence 的迟到通知，不同客户端不能共用序号。
+type ConnectionState struct {
+	Generation uint64
+	Sequence   uint64
+	Connected  bool
+}
+
+type streamConnection struct {
+	conn       *websocket.Conn
+	generation uint64
+	writeMutex sync.Mutex
+}
+
+// 同一连接的心跳与 ACK 共用写锁，不将旧帧写到后继连接。
+func (connection *streamConnection) writeJSON(value interface{}) error {
+	connection.writeMutex.Lock()
+	defer connection.writeMutex.Unlock()
+	return connection.conn.WriteJSON(value)
+}
+
+func (connection *streamConnection) writePing() error {
+	connection.writeMutex.Lock()
+	defer connection.writeMutex.Unlock()
+	return connection.conn.WriteMessage(websocket.PingMessage, nil)
+}
+
+type frameConnectionContextKey struct{}
+
+type frameConnectionContext struct {
+	client     *StreamClient
+	connection *streamConnection
+}
+
 type StreamClient struct {
 	AppCredential *AppCredentialConfig
 	UserAgent     *UserAgentConfig
-	AutoReconnect bool
+	AutoReconnect bool // 运行中通过 WithAutoReconnect 修改，避免与连接循环发生未同步读写
 
 	subscriptions map[string]map[string]handler.IFrameHandler
 
-	conn          *websocket.Conn
-	sessionId     string
-	mutex         sync.Mutex
-	extras        map[string]string
-	openApiHost   string
-	proxy         string
-	keepAliveIdle time.Duration
+	connection             *streamConnection
+	generation             uint64
+	sequence               uint64
+	connectionStateHandler func(ConnectionState)
+	mutex                  sync.Mutex
+	extras                 map[string]string
+	openApiHost            string
+	proxy                  string
+	keepAliveIdle          time.Duration
 }
 
 func NewStreamClient(options ...ClientOption) *StreamClient {
@@ -71,21 +108,32 @@ func NewStreamClient(options ...ClientOption) *StreamClient {
 	return cli
 }
 
+// Start 建立连接；已有连接时不重复取票或产生新代次回执。
 func (cli *StreamClient) Start(ctx context.Context) error {
-	if cli.conn != nil {
-		return nil
-	}
+	_, err := cli.start(ctx, nil)
+	return err
+}
 
+// reconnectGeneration 非空时，仅该断开代次仍有资格建立后继连接。
+func (cli *StreamClient) start(ctx context.Context, reconnectGeneration *uint64) (bool, error) {
 	cli.mutex.Lock()
-	defer cli.mutex.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			cli.mutex.Unlock()
+		}
+	}()
 
-	if cli.conn != nil {
-		return nil
+	if reconnectGeneration != nil && (cli.generation != *reconnectGeneration || !cli.AutoReconnect) {
+		return false, nil
+	}
+	if cli.connection != nil {
+		return false, nil
 	}
 
 	endpoint, err := cli.GetConnectionEndpoint(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	wssUrl := fmt.Sprintf("%s?ticket=%s", endpoint.Endpoint, endpoint.Ticket)
@@ -99,7 +147,7 @@ func (cli *StreamClient) Start(ctx context.Context) error {
 	} else {
 		proxyURL, err := url.Parse(cli.proxy)
 		if err != nil {
-			return err
+			return false, err
 		}
 		dialer = &websocket.Dialer{
 			Proxy: http.ProxyURL(proxyURL),
@@ -108,38 +156,43 @@ func (cli *StreamClient) Start(ctx context.Context) error {
 
 	conn, resp, err := dialer.Dial(wssUrl, header)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// 建连失败
 	if resp.StatusCode >= http.StatusBadRequest {
-		return utils.ErrorFromHttpResponseBody(resp)
+		_ = conn.Close()
+		return false, utils.ErrorFromHttpResponseBody(resp)
 	}
 
-	cli.conn = conn
-	cli.sessionId = endpoint.Ticket
+	cli.generation++
+	connection := &streamConnection{conn: conn, generation: cli.generation}
+	cli.connection = connection
+	state, notify := cli.connectionStateLocked(true)
+	cli.mutex.Unlock()
+	locked = false
 
-	logger.GetLogger().Infof("connect success, sessionId=[%s]", cli.sessionId)
+	logger.GetLogger().Infof("connect success, sessionId=[%s]", endpoint.Ticket)
+	publishConnectionState(notify, state)
 
-	go cli.processLoop()
+	go cli.processLoop(connection)
 
-	return nil
+	return true, nil
 }
 
-func (cli *StreamClient) processLoop() {
+func (cli *StreamClient) processLoop(connection *streamConnection) {
 	defer func() {
 		if err := recover(); err != nil {
 			logger.GetLogger().Errorf("connection process panic due to unknown reason, error=[%s]", err)
 		}
-		if cli.AutoReconnect {
-			go cli.reconnect()
+		cli.closeConnection(connection)
+		cli.mutex.Lock()
+		reconnect := cli.AutoReconnect && cli.generation == connection.generation && cli.connection == nil
+		cli.mutex.Unlock()
+		if reconnect {
+			go cli.reconnect(connection.generation)
 		}
 	}()
-
-	if cli.conn == nil {
-		logger.GetLogger().Errorf("connection process connect nil, maybe disconnected.")
-		return
-	}
 
 	readChan := make(chan []byte, 1)
 	pongChan := make(chan struct{}, 1)
@@ -150,7 +203,7 @@ func (cli *StreamClient) processLoop() {
 	}
 	defer signalDone()
 
-	cli.conn.SetPongHandler(func(appData string) error {
+	connection.conn.SetPongHandler(func(appData string) error {
 		select {
 		case pongChan <- struct{}{}:
 		default:
@@ -160,9 +213,10 @@ func (cli *StreamClient) processLoop() {
 	//开始启动协程读数据
 	go func() {
 		for {
-			messageType, message, err := cli.conn.ReadMessage()
+			messageType, message, err := connection.conn.ReadMessage()
 			if err != nil {
 				logger.GetLogger().Errorf("connection process read message error: messageType=[%d] message=[%s] error=[%s]", messageType, string(message), err)
+				cli.closeConnection(connection)
 				signalDone()
 				return
 			}
@@ -183,13 +237,13 @@ func (cli *StreamClient) processLoop() {
 		case msg, ok := <-readChan:
 			timer.Stop()
 			if ok {
-				go cli.processDataFrame(msg)
+				go cli.processDataFrame(connection, msg)
 			} else {
 				logger.GetLogger().Errorf("connection process is closed")
 				return
 			}
 		case <-timer.C:
-			e := cli.conn.WriteMessage(websocket.PingMessage, nil)
+			e := connection.writePing()
 			if e != nil {
 				logger.GetLogger().Errorf("connection write ping message error: error=[%s]", e)
 				return
@@ -200,6 +254,7 @@ func (cli *StreamClient) processLoop() {
 					return
 				case <-time.After(5 * time.Second):
 					logger.GetLogger().Errorf("ping time out, connection is closing")
+					cli.closeConnection(connection)
 					signalDone()
 					return
 				case <-done:
@@ -213,7 +268,7 @@ func (cli *StreamClient) processLoop() {
 	}
 }
 
-func (cli *StreamClient) processDataFrame(rawData []byte) {
+func (cli *StreamClient) processDataFrame(connection *streamConnection, rawData []byte) {
 	defer func() {
 		if err := recover(); err != nil {
 			logger.GetLogger().Errorf("connection processDataFrame panic, error=[%s]", err)
@@ -237,7 +292,8 @@ func (cli *StreamClient) processDataFrame(rawData []byte) {
 		// 没有注册handler，返回404
 		dataAck = payload.NewDataFrameResponse(payload.DataFrameResponseStatusCodeKHandlerNotFound)
 	} else {
-		dataAck, err = frameHandler(context.Background(), dataFrame)
+		ctx := context.WithValue(context.Background(), frameConnectionContextKey{}, frameConnectionContext{client: cli, connection: connection})
+		dataAck, err = frameHandler(ctx, dataFrame)
 
 		if err != nil && dataAck == nil {
 			dataAck = payload.NewErrorDataFrameResponse(err)
@@ -256,7 +312,7 @@ func (cli *StreamClient) processDataFrame(rawData []byte) {
 		dataAck.SetHeader(payload.DataFrameHeaderKContentType, payload.DataFrameContentTypeKJson)
 	}
 
-	errSend := cli.SendDataFrameResponse(context.Background(), dataAck)
+	errSend := connection.writeJSON(dataAck)
 	sentBytes, _ := json.Marshal(dataAck)
 	logger.GetLogger().Debugf("[wire] [websocket] local => remote:\n%s", string(sentBytes))
 
@@ -265,41 +321,66 @@ func (cli *StreamClient) processDataFrame(rawData []byte) {
 	}
 }
 
+// Close 关闭调用时的当前连接；重复调用不重复产生断开回执。
+// 自动重连策略保持不变，停止实例时应先使用 WithAutoReconnect(false)。
 func (cli *StreamClient) Close() {
-	if cli.conn == nil {
-		return
-	}
-
 	cli.mutex.Lock()
-	defer cli.mutex.Unlock()
-
-	if cli.conn == nil {
-		return
-	}
-
-	if err := cli.conn.Close(); err != nil {
-		logger.GetLogger().Errorf("StreamClient close. error=[%s]", err)
-	}
-	cli.conn = nil
-	cli.sessionId = ""
+	connection := cli.connection
+	cli.mutex.Unlock()
+	cli.closeConnection(connection)
 }
 
-func (cli *StreamClient) reconnect() {
+func (cli *StreamClient) closeConnection(connection *streamConnection) {
+	if connection == nil {
+		return
+	}
+	cli.mutex.Lock()
+	if cli.connection != connection {
+		cli.mutex.Unlock()
+		return
+	}
+	cli.connection = nil
+	state, notify := cli.connectionStateLocked(false)
+	cli.mutex.Unlock()
+	if err := connection.conn.Close(); err != nil {
+		logger.GetLogger().Errorf("StreamClient close. error=[%s]", err)
+	}
+	publishConnectionState(notify, state)
+}
+
+func (cli *StreamClient) connectionStateLocked(connected bool) (ConnectionState, func(ConnectionState)) {
+	cli.sequence++
+	return ConnectionState{Generation: cli.generation, Sequence: cli.sequence, Connected: connected}, cli.connectionStateHandler
+}
+
+func publishConnectionState(handler func(ConnectionState), state ConnectionState) {
+	if handler == nil {
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			logger.GetLogger().Errorf("connection state handler panicked")
+		}
+	}()
+	handler(state)
+}
+
+func (cli *StreamClient) reconnect(generation uint64) {
 	defer func() {
 		if err := recover(); err != nil {
 			logger.GetLogger().Errorf("reconect panic due to unknown reason. error=[%s]", err)
 		}
 	}()
 
-	cli.Close()
-
 	for {
-		err := cli.Start(context.Background())
+		started, err := cli.start(context.Background(), &generation)
 		if err != nil {
 			logger.GetLogger().Errorf("StreamClient reconnect error. error=[%s]", err)
 			time.Sleep(time.Second * 3)
-		} else {
+		} else if started {
 			logger.GetLogger().Infof("StreamClient reconnect success")
+			return
+		} else {
 			return
 		}
 	}
@@ -446,7 +527,15 @@ func (cli *StreamClient) GetConnectionEndpoint(ctx context.Context) (*payload.Co
 func (cli *StreamClient) OnDisconnect(ctx context.Context, df *payload.DataFrame) (*payload.DataFrameResponse, error) {
 	logger.GetLogger().Debugf("StreamClient.OnDisconnect")
 
-	cli.Close()
+	connection, err := cli.frameConnection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if connection != nil {
+		cli.closeConnection(connection)
+	} else {
+		cli.Close()
+	}
 	return nil, nil
 }
 
@@ -463,11 +552,34 @@ func (cli *StreamClient) SendDataFrameResponse(ctx context.Context, resp *payloa
 		return errors.New("SendDataFrameResponseError_ResponseNil")
 	}
 
-	if cli.conn == nil {
+	connection, err := cli.frameConnection(ctx)
+	if err != nil {
+		return err
+	}
+	if connection == nil {
+		cli.mutex.Lock()
+		connection = cli.connection
+		cli.mutex.Unlock()
+	}
+	if connection == nil {
 		logger.GetLogger().Errorf("SendDataFrameResponse error, conn nil, maybe disconnected.")
 		return errors.New("disconnected")
 	}
-	return cli.conn.WriteJSON(resp)
+	return connection.writeJSON(resp)
+}
+
+func (cli *StreamClient) frameConnection(ctx context.Context) (*streamConnection, error) {
+	if ctx == nil {
+		return nil, nil
+	}
+	frame, exists := ctx.Value(frameConnectionContextKey{}).(frameConnectionContext)
+	if !exists {
+		return nil, nil
+	}
+	if frame.client != cli {
+		return nil, errors.New("frame context belongs to another stream client")
+	}
+	return frame.connection, nil
 }
 
 // 通用注册函数
