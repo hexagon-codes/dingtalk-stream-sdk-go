@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"time"
+
+	"github.com/open-dingtalk/dingtalk-stream-sdk-go/utils"
 )
 
 type ChatbotReplier struct {
@@ -39,7 +39,10 @@ func (r *ChatbotReplier) SimpleReplyMarkdown(ctx context.Context, sessionWebhook
 }
 
 func (r *ChatbotReplier) ReplyMessage(ctx context.Context, sessionWebhook string, requestBody map[string]interface{}) error {
-	requestJsonBody, _ := json.Marshal(requestBody)
+	requestJsonBody, err := json.Marshal(requestBody)
+	if err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, sessionWebhook, bytes.NewReader(requestJsonBody))
 	if err != nil {
 		return err
@@ -58,16 +61,11 @@ func (r *ChatbotReplier) ReplyMessage(ctx context.Context, sessionWebhook string
 		return err
 	}
 
-	if resp.StatusCode != 200 {
-		defer resp.Body.Close()
-
-		responseJsonBody, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return err
-		}
-
-		return fmt.Errorf(string(responseJsonBody))
+	if resp.StatusCode != http.StatusOK {
+		return utils.ErrorFromHttpResponseBody(resp)
 	}
 
+	// 平台已确认成功，关闭连接的结果不能使调用方重复投递。
+	_ = resp.Body.Close()
 	return nil
 }

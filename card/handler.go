@@ -3,6 +3,7 @@ package card
 import (
 	"context"
 	"encoding/json"
+
 	"github.com/open-dingtalk/dingtalk-stream-sdk-go/payload"
 )
 
@@ -24,7 +25,13 @@ func (h *DefaultCardCallbackFrameHandler) OnEventReceived(ctx context.Context, d
 	if err != nil {
 		return nil, err
 	}
-	json.Unmarshal([]byte(msgData.Content), &msgData.CardActionData)
+	// 旧卡片可省略交互内容。解码失败时保留原始字段，不向回调暴露只解析了一半的数据。
+	if msgData.Content != "" {
+		var action PrivateCardActionData
+		if err := json.Unmarshal([]byte(msgData.Content), &action); err == nil {
+			msgData.CardActionData = action
+		}
+	}
 
 	if h.defaultHandler == nil {
 		return payload.NewDataFrameResponse(payload.DataFrameResponseStatusCodeKHandlerNotFound), nil

@@ -17,12 +17,17 @@ func ErrorFromHttpResponseBody(resp *http.Response) error {
 		return errors.New("HttpResponseNil")
 	}
 
-	defer resp.Body.Close()
-
 	responseBody, err := io.ReadAll(resp.Body)
+	closeErr := resp.Body.Close()
 	if err != nil {
 		return err
 	}
 
+	if len(responseBody) == 0 {
+		if closeErr != nil {
+			return closeErr
+		}
+		return errors.New(resp.Status)
+	}
 	return errors.New(string(responseBody))
 }
