@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sync"
@@ -71,6 +72,8 @@ type StreamClient struct {
 	subscriptions map[string]map[string]handler.IFrameHandler
 
 	connection             *streamConnection
+	dialDone               chan struct{}
+	cancelDial             context.CancelFunc
 	generation             uint64
 	sequence               uint64
 	connectionStateHandler func(ConnectionState)
@@ -116,68 +119,111 @@ func (cli *StreamClient) Start(ctx context.Context) error {
 
 // reconnectGeneration 非空时，仅该断开代次仍有资格建立后继连接。
 func (cli *StreamClient) start(ctx context.Context, reconnectGeneration *uint64) (bool, error) {
-	cli.mutex.Lock()
-	locked := true
-	defer func() {
-		if locked {
+	// 同一实例只保留一个建连者，等待者可独立取消。取票、握手期间允许关闭和查询状态。
+	for {
+		cli.mutex.Lock()
+		if cli.connection != nil || (reconnectGeneration != nil && (cli.generation != *reconnectGeneration || !cli.AutoReconnect)) {
 			cli.mutex.Unlock()
+			return false, nil
 		}
-	}()
-
-	if reconnectGeneration != nil && (cli.generation != *reconnectGeneration || !cli.AutoReconnect) {
-		return false, nil
+		done := cli.dialDone
+		if done == nil {
+			break
+		}
+		cli.mutex.Unlock()
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-done:
+		}
 	}
-	if cli.connection != nil {
-		return false, nil
-	}
+	dialCtx, cancel := context.WithCancel(ctx)
+	cli.dialDone, cli.cancelDial = make(chan struct{}), cancel
+	cli.mutex.Unlock()
+	defer cancel()
 
-	endpoint, err := cli.GetConnectionEndpoint(ctx)
-	if err != nil {
+	conn, err := cli.dial(dialCtx)
+	cli.mutex.Lock()
+	close(cli.dialDone)
+	cli.dialDone, cli.cancelDial = nil, nil
+	if dialCtx.Err() != nil {
+		err = dialCtx.Err()
+	}
+	if err != nil || (reconnectGeneration != nil && (!cli.AutoReconnect || cli.generation != *reconnectGeneration)) {
+		cli.mutex.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
 		return false, err
 	}
-
-	wssUrl := fmt.Sprintf("%s?ticket=%s", endpoint.Endpoint, endpoint.Ticket)
-
-	header := make(http.Header)
-
-	var dialer *websocket.Dialer
-
-	if len(cli.proxy) == 0 {
-		dialer = websocket.DefaultDialer
-	} else {
-		proxyURL, err := url.Parse(cli.proxy)
-		if err != nil {
-			return false, err
-		}
-		dialer = &websocket.Dialer{
-			Proxy: http.ProxyURL(proxyURL),
-		}
-	}
-
-	conn, resp, err := dialer.Dial(wssUrl, header)
-	if err != nil {
-		return false, err
-	}
-
-	// 建连失败
-	if resp.StatusCode >= http.StatusBadRequest {
-		_ = conn.Close()
-		return false, utils.ErrorFromHttpResponseBody(resp)
-	}
-
 	cli.generation++
 	connection := &streamConnection{conn: conn, generation: cli.generation}
 	cli.connection = connection
 	state, notify := cli.connectionStateLocked(true)
 	cli.mutex.Unlock()
-	locked = false
 
-	logger.GetLogger().Infof("connect success, sessionId=[%s]", endpoint.Ticket)
+	logger.GetLogger().Infof("connect success, sessionId=[%s]", fmt.Sprint(connection.generation))
 	publishConnectionState(notify, state)
 
 	go cli.processLoop(connection)
 
 	return true, nil
+}
+
+func (cli *StreamClient) dial(ctx context.Context) (*websocket.Conn, error) {
+	endpoint, err := cli.GetConnectionEndpoint(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dialer := *websocket.DefaultDialer
+	if cli.proxy != "" {
+		proxyURL, err := url.Parse(cli.proxy)
+		if err != nil {
+			return nil, err
+		}
+		dialer.Proxy = http.ProxyURL(proxyURL)
+	}
+
+	// Gorilla 的 DialContext 在 TCP 建立后只设置截止时间，不会因调用方取消而中断握手读。
+	// 只在握手期间跟踪底层连接，交给读循环前必须先撤销监听。
+	var watchdog sync.WaitGroup
+	done := make(chan struct{})
+	defer func() { close(done); watchdog.Wait() }()
+	watch := func(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+		return func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			c, err := dial(dialCtx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			watchdog.Add(1)
+			go func() {
+				defer watchdog.Done()
+				select {
+				case <-ctx.Done():
+					_ = c.Close()
+				case <-done:
+				}
+			}()
+			return c, nil
+		}
+	}
+	dial := dialer.NetDialContext
+	if dial == nil {
+		if legacy := dialer.NetDial; legacy != nil {
+			dial = func(_ context.Context, network, address string) (net.Conn, error) { return legacy(network, address) }
+		} else {
+			dial = (&net.Dialer{}).DialContext
+		}
+	}
+	dialer.NetDialContext = watch(dial)
+	if dialer.NetDialTLSContext != nil {
+		dialer.NetDialTLSContext = watch(dialer.NetDialTLSContext)
+	}
+	conn, resp, err := dialer.DialContext(ctx, fmt.Sprintf("%s?ticket=%s", endpoint.Endpoint, endpoint.Ticket), nil)
+	if err != nil && resp != nil {
+		_ = resp.Body.Close()
+	}
+	return conn, err
 }
 
 func (cli *StreamClient) processLoop(connection *streamConnection) {
@@ -325,6 +371,9 @@ func (cli *StreamClient) processDataFrame(connection *streamConnection, rawData 
 // 自动重连策略保持不变，停止实例时应先使用 WithAutoReconnect(false)。
 func (cli *StreamClient) Close() {
 	cli.mutex.Lock()
+	if cli.cancelDial != nil {
+		cli.cancelDial()
+	}
 	connection := cli.connection
 	cli.mutex.Unlock()
 	cli.closeConnection(connection)
@@ -501,11 +550,13 @@ func (cli *StreamClient) GetConnectionEndpoint(ctx context.Context) (*payload.Co
 		return nil, utils.ErrorFromHttpResponseBody(resp)
 	}
 
-	defer resp.Body.Close()
-
 	responseJsonBody, err := io.ReadAll(resp.Body)
+	closeErr := resp.Body.Close()
 	if err != nil {
 		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
 	}
 	logger.GetLogger().Debugf("[wire] [http] remote => localhost:\n%s %s\n%s\n\n%s",
 		resp.Proto, resp.Status,
