@@ -1,5 +1,7 @@
 package logger
 
+import "sync"
+
 /**
  * @Author linya.jj
  * @Date 2023/3/22 14:30
@@ -18,18 +20,24 @@ type ILogger interface {
 }
 
 var (
-	sdkLogger ILogger
+	sdkLogger   ILogger
+	loggerMutex sync.RWMutex
 )
 
 func SetLogger(customLogger ILogger) {
+	loggerMutex.Lock()
+	defer loggerMutex.Unlock()
 	sdkLogger = customLogger
 }
 
 func GetLogger() ILogger {
-	if sdkLogger == nil {
-		sdkLogger = &doNothingLogger{}
+	loggerMutex.RLock()
+	current := sdkLogger
+	loggerMutex.RUnlock()
+	if current == nil {
+		return &doNothingLogger{}
 	}
-	return sdkLogger
+	return current
 }
 
 type doNothingLogger struct {
