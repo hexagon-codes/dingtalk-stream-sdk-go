@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -38,55 +39,52 @@ type ConnectionState struct {
 	Connected  bool
 }
 
-type streamConnection struct {
-	conn       *websocket.Conn
-	generation uint64
-	writeMutex sync.Mutex
-}
-
-// 同一连接的心跳与 ACK 共用写锁，不将旧帧写到后继连接。
-func (connection *streamConnection) writeJSON(value interface{}) error {
-	connection.writeMutex.Lock()
-	defer connection.writeMutex.Unlock()
-	return connection.conn.WriteJSON(value)
-}
-
-func (connection *streamConnection) writePing() error {
-	connection.writeMutex.Lock()
-	defer connection.writeMutex.Unlock()
-	return connection.conn.WriteMessage(websocket.PingMessage, nil)
-}
-
-type frameConnectionContextKey struct{}
-
 type frameConnectionContext struct {
-	client     *StreamClient
-	connection *streamConnection
+	client *StreamClient
+	conn   *websocket.Conn
 }
 
 type StreamClient struct {
 	AppCredential *AppCredentialConfig
 	UserAgent     *UserAgentConfig
-	AutoReconnect bool // 运行中通过 WithAutoReconnect 修改，避免与连接循环发生未同步读写
+	AutoReconnect bool
 
 	subscriptions map[string]map[string]handler.IFrameHandler
 
-	connection             *streamConnection
-	dialDone               chan struct{}
-	cancelDial             context.CancelFunc
+	conn                   *websocket.Conn
+	sessionId              string
+	mutex                  sync.Mutex
+	writeMutex             sync.Mutex
+	startMutex             sync.Mutex
 	generation             uint64
 	sequence               uint64
 	connectionStateHandler func(ConnectionState)
-	mutex                  sync.Mutex
+	lifecycleCtx           context.Context
+	cancel                 context.CancelFunc
 	extras                 map[string]string
 	openApiHost            string
 	proxy                  string
 	keepAliveIdle          time.Duration
+	writeTimeout           time.Duration
+	handlerSlots           chan struct{}
+	maxHandlers            int
 }
 
+type connectionContextKey struct{}
+
+const (
+	defaultWriteTimeout       = 5 * time.Second
+	defaultMaxPendingHandlers = 100
+)
+
 func NewStreamClient(options ...ClientOption) *StreamClient {
+	lifecycleCtx, cancel := context.WithCancel(context.Background())
 	cli := &StreamClient{
 		keepAliveIdle: 120 * time.Second,
+		writeTimeout:  defaultWriteTimeout,
+		maxHandlers:   defaultMaxPendingHandlers,
+		lifecycleCtx:  lifecycleCtx,
+		cancel:        cancel,
 	}
 
 	defaultOptions := []ClientOption{
@@ -107,214 +105,364 @@ func NewStreamClient(options ...ClientOption) *StreamClient {
 
 		option(cli)
 	}
+	cli.handlerSlots = make(chan struct{}, cli.maxHandlers)
 
 	return cli
 }
 
-// Start 建立连接；已有连接时不重复取票或产生新代次回执。
 func (cli *StreamClient) Start(ctx context.Context) error {
-	_, err := cli.start(ctx, nil)
-	return err
+	return cli.start(ctx, nil)
 }
 
-// reconnectGeneration 非空时，仅该断开代次仍有资格建立后继连接。
-func (cli *StreamClient) start(ctx context.Context, reconnectGeneration *uint64) (bool, error) {
-	// 同一实例只保留一个建连者，等待者可独立取消。取票、握手期间允许关闭和查询状态。
-	for {
-		cli.mutex.Lock()
-		if cli.connection != nil || (reconnectGeneration != nil && (cli.generation != *reconnectGeneration || !cli.AutoReconnect)) {
-			cli.mutex.Unlock()
-			return false, nil
-		}
-		done := cli.dialDone
-		if done == nil {
-			break
-		}
-		cli.mutex.Unlock()
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-done:
-		}
-	}
-	dialCtx, cancel := context.WithCancel(ctx)
-	cli.dialDone, cli.cancelDial = make(chan struct{}), cancel
-	cli.mutex.Unlock()
-	defer cancel()
+func (cli *StreamClient) start(ctx context.Context, expectedLifecycle context.Context) error {
+	cli.startMutex.Lock()
+	defer cli.startMutex.Unlock()
 
-	conn, err := cli.dial(dialCtx)
 	cli.mutex.Lock()
-	close(cli.dialDone)
-	cli.dialDone, cli.cancelDial = nil, nil
-	if dialCtx.Err() != nil {
-		err = dialCtx.Err()
-	}
-	if err != nil || (reconnectGeneration != nil && (!cli.AutoReconnect || cli.generation != *reconnectGeneration)) {
+	if cli.conn != nil {
 		cli.mutex.Unlock()
-		if conn != nil {
-			_ = conn.Close()
-		}
-		return false, err
+		return nil
 	}
-	cli.generation++
-	connection := &streamConnection{conn: conn, generation: cli.generation}
-	cli.connection = connection
-	state, notify := cli.connectionStateLocked(true)
+	if expectedLifecycle == nil {
+		if cli.lifecycleCtx == nil || cli.lifecycleCtx.Err() != nil {
+			cli.lifecycleCtx, cli.cancel = context.WithCancel(context.Background())
+		}
+	} else if cli.lifecycleCtx != expectedLifecycle || expectedLifecycle.Err() != nil {
+		cli.mutex.Unlock()
+		return context.Canceled
+	}
+	lifecycleCtx := cli.lifecycleCtx
 	cli.mutex.Unlock()
 
-	logger.GetLogger().Infof("connect success, sessionId=[%s]", fmt.Sprint(connection.generation))
-	publishConnectionState(notify, state)
+	connectCtx, cancelConnect := contextWithLifecycle(ctx, lifecycleCtx)
+	defer cancelConnect()
 
-	go cli.processLoop(connection)
-
-	return true, nil
-}
-
-func (cli *StreamClient) dial(ctx context.Context) (*websocket.Conn, error) {
-	endpoint, err := cli.GetConnectionEndpoint(ctx)
+	endpoint, err := cli.GetConnectionEndpoint(connectCtx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	dialer := *websocket.DefaultDialer
-	if cli.proxy != "" {
+
+	wssUrl := fmt.Sprintf("%s?ticket=%s", endpoint.Endpoint, endpoint.Ticket)
+
+	header := make(http.Header)
+
+	var dialer *websocket.Dialer
+
+	if len(cli.proxy) == 0 {
+		dialer = websocket.DefaultDialer
+	} else {
 		proxyURL, err := url.Parse(cli.proxy)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		dialer.Proxy = http.ProxyURL(proxyURL)
+		dialer = &websocket.Dialer{
+			Proxy: http.ProxyURL(proxyURL),
+		}
 	}
 
-	// Gorilla 的 DialContext 在 TCP 建立后只设置截止时间，不会因调用方取消而中断握手读。
-	// 只在握手期间跟踪底层连接，交给读循环前必须先撤销监听。
-	var watchdog sync.WaitGroup
-	done := make(chan struct{})
-	defer func() { close(done); watchdog.Wait() }()
-	watch := func(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
-		return func(dialCtx context.Context, network, address string) (net.Conn, error) {
-			c, err := dial(dialCtx, network, address)
-			if err != nil {
-				return nil, err
-			}
-			watchdog.Add(1)
-			go func() {
-				defer watchdog.Done()
-				select {
-				case <-ctx.Done():
-					_ = c.Close()
-				case <-done:
-				}
-			}()
-			return c, nil
-		}
+	conn, resp, err := dialWebSocketCancelable(connectCtx, dialer, wssUrl, header)
+	if connectCtx.Err() != nil {
+		closeWebSocketDialResources(conn, resp)
+		return connectCtx.Err()
 	}
-	dial := dialer.NetDialContext
-	if dial == nil {
-		if legacy := dialer.NetDial; legacy != nil {
-			dial = func(_ context.Context, network, address string) (net.Conn, error) { return legacy(network, address) }
-		} else {
-			dial = (&net.Dialer{}).DialContext
-		}
+	if err != nil {
+		closeWebSocketDialResources(conn, resp)
+		return err
 	}
-	dialer.NetDialContext = watch(dial)
-	if dialer.NetDialTLSContext != nil {
-		dialer.NetDialTLSContext = watch(dialer.NetDialTLSContext)
+
+	// 建连失败
+	if resp != nil && resp.StatusCode >= http.StatusBadRequest {
+		_ = conn.Close()
+		return utils.ErrorFromHttpResponseBody(resp)
 	}
-	conn, resp, err := dialer.DialContext(ctx, fmt.Sprintf("%s?ticket=%s", endpoint.Endpoint, endpoint.Ticket), nil)
-	if err != nil && resp != nil {
-		_ = resp.Body.Close()
+
+	cli.mutex.Lock()
+	if cli.lifecycleCtx != lifecycleCtx || lifecycleCtx.Err() != nil {
+		cli.mutex.Unlock()
+		_ = conn.Close()
+		return context.Canceled
 	}
-	return conn, err
+	if cli.conn != nil {
+		cli.mutex.Unlock()
+		_ = conn.Close()
+		return nil
+	}
+	cli.conn = conn
+	cli.generation++
+	state, notify := cli.connectionStateLocked(true)
+	cli.sessionId = endpoint.Ticket
+	keepAliveIdle := cli.keepAliveIdle
+	generation := cli.generation
+	cli.mutex.Unlock()
+
+	logger.GetLogger().Infof("connect success, generation=[%d]", generation)
+	publishConnectionState(notify, state)
+
+	go cli.processConnection(conn, keepAliveIdle)
+
+	return nil
 }
 
-func (cli *StreamClient) processLoop(connection *streamConnection) {
+func contextWithLifecycle(ctx, lifecycleCtx context.Context) (context.Context, context.CancelFunc) {
+	connectCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-lifecycleCtx.Done():
+			cancel()
+		case <-connectCtx.Done():
+		}
+	}()
+	return connectCtx, cancel
+}
+
+func (cli *StreamClient) processLoop() {
+	cli.mutex.Lock()
+	conn := cli.conn
+	keepAliveIdle := cli.keepAliveIdle
+	cli.mutex.Unlock()
+
+	cli.processConnection(conn, keepAliveIdle)
+}
+
+func (cli *StreamClient) processConnection(conn *websocket.Conn, keepAliveIdle time.Duration) {
 	defer func() {
 		if err := recover(); err != nil {
 			logger.GetLogger().Errorf("connection process panic due to unknown reason, error=[%s]", err)
 		}
-		cli.closeConnection(connection)
-		cli.mutex.Lock()
-		reconnect := cli.AutoReconnect && cli.generation == connection.generation && cli.connection == nil
-		cli.mutex.Unlock()
-		if reconnect {
-			go cli.reconnect(connection.generation)
+		lifecycleCtx, shouldReconnect := cli.detachConnection(conn)
+		cli.closeConnection(conn)
+		if shouldReconnect {
+			go cli.reconnect(lifecycleCtx)
 		}
 	}()
 
-	readChan := make(chan []byte, 1)
-	pongChan := make(chan struct{}, 1)
-	done := make(chan struct{})
-	var doneOnce sync.Once
-	signalDone := func() {
-		doneOnce.Do(func() { close(done) })
+	if conn == nil {
+		logger.GetLogger().Errorf("connection process connect nil, maybe disconnected.")
+		return
 	}
-	defer signalDone()
 
-	connection.conn.SetPongHandler(func(appData string) error {
+	// 每个读循环拥有自己的取消信号，退出后不关闭生产者仍可能访问的通道。
+	// see: https://github.com/open-dingtalk/dingtalk-stream-sdk-go/issues/27
+	// see: https://github.com/open-dingtalk/dingtalk-stream-sdk-go/issues/28
+	// see: https://github.com/open-dingtalk/dingtalk-stream-sdk-go/issues/32
+	loopCtx, cancelLoop := context.WithCancel(context.Background())
+	defer cancelLoop()
+
+	// Buffered + non-blocking send: late/extra pongs must never block ReadMessage.
+	pongReceived := make(chan struct{}, 1)
+	conn.SetPongHandler(func(string) error {
 		select {
-		case pongChan <- struct{}{}:
+		case pongReceived <- struct{}{}:
 		default:
 		}
 		return nil
 	})
-	//开始启动协程读数据
+
+	readChan := make(chan []byte)
+	// 读消息 goroutine，退出时关闭 readChan 通知主循环
 	go func() {
+		defer func() {
+			if err := recover(); err != nil {
+				logger.GetLogger().Errorf("connection read loop panic, error=[%s]", err)
+			}
+			close(readChan)
+			cancelLoop()
+		}()
 		for {
-			messageType, message, err := connection.conn.ReadMessage()
+			messageType, message, err := conn.ReadMessage()
 			if err != nil {
 				logger.GetLogger().Errorf("connection process read message error: messageType=[%d] message=[%s] error=[%s]", messageType, string(message), err)
-				cli.closeConnection(connection)
-				signalDone()
 				return
 			}
 			if messageType == websocket.TextMessage {
 				select {
 				case readChan <- message:
-				case <-done:
+				case <-loopCtx.Done():
 					return
 				}
 			}
 		}
 	}()
 
-	//循环处理事件
+	const pingWait = 5 * time.Second
+
 	for {
-		timer := time.NewTimer(cli.keepAliveIdle)
+		var idleTimer <-chan time.Time
+		var timer *time.Timer
+		if keepAliveIdle > 0 {
+			timer = time.NewTimer(keepAliveIdle)
+			idleTimer = timer.C
+		}
+
 		select {
 		case msg, ok := <-readChan:
-			timer.Stop()
-			if ok {
-				go cli.processDataFrame(connection, msg)
-			} else {
+			stopTimer(timer)
+			if !ok {
 				logger.GetLogger().Errorf("connection process is closed")
 				return
 			}
-		case <-timer.C:
-			e := connection.writePing()
-			if e != nil {
-				logger.GetLogger().Errorf("connection write ping message error: error=[%s]", e)
+			cli.dispatchDataFrameForConnectionContext(loopCtx, conn, msg)
+
+		case <-idleTimer:
+			// Drain a stale pong signal from a previous round.
+			select {
+			case <-pongReceived:
+			default:
+			}
+
+			if err := cli.writeControlToConnection(conn, websocket.PingMessage, nil); err != nil {
+				logger.GetLogger().Errorf("connection write ping message error: error=[%s]", err)
 				return
 			}
-			go func() {
-				select {
-				case <-pongChan:
-					return
-				case <-time.After(5 * time.Second):
-					logger.GetLogger().Errorf("ping time out, connection is closing")
-					cli.closeConnection(connection)
-					signalDone()
-					return
-				case <-done:
+
+			// Wait for pong synchronously so we never race multiple waiters on one channel.
+			select {
+			case <-pongReceived:
+				// alive
+			case msg, ok := <-readChan:
+				// Any inbound traffic means the connection is still up.
+				if !ok {
+					logger.GetLogger().Errorf("connection process is closed")
 					return
 				}
-			}()
-		case <-done:
-			timer.Stop()
+				cli.dispatchDataFrameForConnectionContext(loopCtx, conn, msg)
+			case <-time.After(pingWait):
+				logger.GetLogger().Errorf("ping time out, connection is closing")
+				_ = conn.Close()
+				cancelLoop()
+				return
+			case <-loopCtx.Done():
+				return
+			}
+
+		case <-loopCtx.Done():
+			stopTimer(timer)
 			return
 		}
 	}
 }
 
-func (cli *StreamClient) processDataFrame(connection *streamConnection, rawData []byte) {
+func stopTimer(timer *time.Timer) {
+	if timer == nil {
+		return
+	}
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+}
+
+func (cli *StreamClient) writeMessage(messageType int, data []byte) error {
+	cli.mutex.Lock()
+	conn := cli.conn
+	cli.mutex.Unlock()
+
+	return cli.writeMessageToConnection(conn, messageType, data)
+}
+
+func (cli *StreamClient) writeMessageToConnection(conn *websocket.Conn, messageType int, data []byte) error {
+	if conn == nil {
+		return errors.New("disconnected")
+	}
+
+	cli.writeMutex.Lock()
+	defer cli.writeMutex.Unlock()
+	if err := conn.SetWriteDeadline(time.Now().Add(cli.getWriteTimeout())); err != nil {
+		return err
+	}
+	return conn.WriteMessage(messageType, data)
+}
+
+func (cli *StreamClient) writeControlToConnection(conn *websocket.Conn, messageType int, data []byte) error {
+	if conn == nil {
+		return errors.New("disconnected")
+	}
+
+	// Gorilla permits WriteControl concurrently with data writes. Keeping
+	// heartbeat control frames out of writeMutex ensures a blocked application
+	// write cannot prevent keepalive from timing out and closing the connection.
+	return conn.WriteControl(messageType, data, time.Now().Add(cli.getWriteTimeout()))
+}
+
+func (cli *StreamClient) writeJSON(v interface{}) error {
+	cli.mutex.Lock()
+	conn := cli.conn
+	cli.mutex.Unlock()
+
+	return cli.writeJSONToConnection(conn, v)
+}
+
+func (cli *StreamClient) writeJSONToConnection(conn *websocket.Conn, v interface{}) error {
+	if conn == nil {
+		return errors.New("disconnected")
+	}
+
+	cli.writeMutex.Lock()
+	defer cli.writeMutex.Unlock()
+	if err := conn.SetWriteDeadline(time.Now().Add(cli.getWriteTimeout())); err != nil {
+		return err
+	}
+	return conn.WriteJSON(v)
+}
+
+func (cli *StreamClient) getWriteTimeout() time.Duration {
+	if cli.writeTimeout <= 0 {
+		return defaultWriteTimeout
+	}
+	return cli.writeTimeout
+}
+
+func (cli *StreamClient) processDataFrame(rawData []byte) {
+	cli.mutex.Lock()
+	conn := cli.conn
+	cli.mutex.Unlock()
+
+	cli.processDataFrameForConnection(conn, rawData)
+}
+
+func (cli *StreamClient) dispatchDataFrameForConnection(conn *websocket.Conn, rawData []byte) {
+	cli.dispatchDataFrameForConnectionContext(context.Background(), conn, rawData)
+}
+
+func (cli *StreamClient) dispatchDataFrameForConnectionContext(
+	ctx context.Context,
+	conn *websocket.Conn,
+	rawData []byte,
+) {
+	select {
+	case cli.handlerSlots <- struct{}{}:
+		go func() {
+			defer func() {
+				<-cli.handlerSlots
+			}()
+			cli.processDataFrameForConnectionContext(ctx, conn, rawData)
+		}()
+	default:
+		dataFrame, err := payload.DecodeDataFrame(rawData)
+		if err == nil && dataFrame != nil && dataFrame.Type == utils.SubscriptionTypeKSystem {
+			// System frames control connection lifecycle and must not be starved
+			// by slow application handlers. Process them synchronously to keep
+			// control-frame work bounded even if the server sends a burst.
+			cli.processDataFrameForConnectionContext(ctx, conn, rawData)
+			return
+		}
+		logger.GetLogger().Warningf(
+			"connection handler capacity reached, message is left unacknowledged for retry",
+		)
+	}
+}
+
+func (cli *StreamClient) processDataFrameForConnection(conn *websocket.Conn, rawData []byte) {
+	cli.processDataFrameForConnectionContext(context.Background(), conn, rawData)
+}
+
+func (cli *StreamClient) processDataFrameForConnectionContext(
+	ctx context.Context,
+	conn *websocket.Conn,
+	rawData []byte,
+) {
 	defer func() {
 		if err := recover(); err != nil {
 			logger.GetLogger().Errorf("connection processDataFrame panic, error=[%s]", err)
@@ -338,8 +486,11 @@ func (cli *StreamClient) processDataFrame(connection *streamConnection, rawData 
 		// 没有注册handler，返回404
 		dataAck = payload.NewDataFrameResponse(payload.DataFrameResponseStatusCodeKHandlerNotFound)
 	} else {
-		ctx := context.WithValue(context.Background(), frameConnectionContextKey{}, frameConnectionContext{client: cli, connection: connection})
-		dataAck, err = frameHandler(ctx, dataFrame)
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		frameContext := context.WithValue(ctx, connectionContextKey{}, frameConnectionContext{client: cli, conn: conn})
+		dataAck, err = frameHandler(frameContext, dataFrame)
 
 		if err != nil && dataAck == nil {
 			dataAck = payload.NewErrorDataFrameResponse(err)
@@ -358,82 +509,119 @@ func (cli *StreamClient) processDataFrame(connection *streamConnection, rawData 
 		dataAck.SetHeader(payload.DataFrameHeaderKContentType, payload.DataFrameContentTypeKJson)
 	}
 
-	errSend := connection.writeJSON(dataAck)
+	errSend := cli.sendDataFrameResponse(conn, dataAck)
 	sentBytes, _ := json.Marshal(dataAck)
 	logger.GetLogger().Debugf("[wire] [websocket] local => remote:\n%s", string(sentBytes))
 
 	if errSend != nil {
 		logger.GetLogger().Errorf("connection processDataFrame send response error: error=[%s]", errSend)
 	}
+	if dataFrame.Type == utils.SubscriptionTypeKSystem && dataFrame.GetTopic() == "disconnect" {
+		// Acknowledge the server command on the source connection before
+		// closing it. Closing inside OnDisconnect makes the ACK write fail and
+		// causes the server to retry an already-processed disconnect command.
+		cli.closeOwnedConnection(conn)
+	}
 }
 
-// Close 关闭调用时的当前连接；重复调用不重复产生断开回执。
-// 自动重连策略保持不变，停止实例时应先使用 WithAutoReconnect(false)。
+func closeWebSocketDialResources(conn *websocket.Conn, resp *http.Response) {
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+}
+
 func (cli *StreamClient) Close() {
 	cli.mutex.Lock()
-	if cli.cancelDial != nil {
-		cli.cancelDial()
+	conn := cli.conn
+	var state ConnectionState
+	var notify func(ConnectionState)
+	if conn != nil {
+		state, notify = cli.connectionStateLocked(false)
 	}
-	connection := cli.connection
+	cli.conn = nil
+	cli.sessionId = ""
+	if cli.cancel != nil {
+		cli.cancel()
+	}
 	cli.mutex.Unlock()
-	cli.closeConnection(connection)
+
+	publishConnectionState(notify, state)
+	if conn != nil {
+		if err := conn.Close(); err != nil {
+			logger.GetLogger().Errorf("StreamClient close. error=[%s]", err)
+		}
+	}
 }
 
-func (cli *StreamClient) closeConnection(connection *streamConnection) {
-	if connection == nil {
-		return
+func (cli *StreamClient) detachConnection(conn *websocket.Conn) (context.Context, bool) {
+	if conn == nil {
+		return nil, false
 	}
+
 	cli.mutex.Lock()
-	if cli.connection != connection {
+	if cli.conn != conn {
 		cli.mutex.Unlock()
-		return
+		return nil, false
 	}
-	cli.connection = nil
+
+	cli.conn = nil
+	cli.sessionId = ""
+	lifecycleCtx, reconnect := cli.lifecycleCtx, cli.AutoReconnect
 	state, notify := cli.connectionStateLocked(false)
 	cli.mutex.Unlock()
-	if err := connection.conn.Close(); err != nil {
-		logger.GetLogger().Errorf("StreamClient close. error=[%s]", err)
-	}
 	publishConnectionState(notify, state)
+	return lifecycleCtx, reconnect
 }
 
-func (cli *StreamClient) connectionStateLocked(connected bool) (ConnectionState, func(ConnectionState)) {
-	cli.sequence++
-	return ConnectionState{Generation: cli.generation, Sequence: cli.sequence, Connected: connected}, cli.connectionStateHandler
-}
-
-func publishConnectionState(handler func(ConnectionState), state ConnectionState) {
-	if handler == nil {
+func (cli *StreamClient) closeConnection(conn *websocket.Conn) {
+	if conn == nil {
 		return
 	}
-	defer func() {
-		if recover() != nil {
-			logger.GetLogger().Errorf("connection state handler panicked")
-		}
-	}()
-	handler(state)
+	if err := conn.Close(); err != nil {
+		logger.GetLogger().Errorf("StreamClient close. error=[%s]", err)
+	}
 }
 
-func (cli *StreamClient) reconnect(generation uint64) {
+func (cli *StreamClient) reconnect(lifecycleCtx context.Context) {
 	defer func() {
 		if err := recover(); err != nil {
 			logger.GetLogger().Errorf("reconect panic due to unknown reason. error=[%s]", err)
 		}
 	}()
 
-	for {
-		started, err := cli.start(context.Background(), &generation)
-		if err != nil {
-			logger.GetLogger().Errorf("StreamClient reconnect error. error=[%s]", err)
-			time.Sleep(time.Second * 3)
-		} else if started {
-			logger.GetLogger().Infof("StreamClient reconnect success")
-			return
-		} else {
+	// Backoff before retrying to avoid credential reconnect storms / server-side throttling.
+	backoff := 3 * time.Second
+	const maxBackoff = 60 * time.Second
+	random := rand.New(rand.NewSource(time.Now().UnixNano()))
+
+	for attempt := 1; ; attempt++ {
+		jitter := time.Duration(random.Int63n(int64(backoff/5) + 1))
+		timer := time.NewTimer(backoff + jitter)
+		select {
+		case <-timer.C:
+		case <-lifecycleCtx.Done():
+			stopTimer(timer)
 			return
 		}
-	}
 
+		err := cli.start(lifecycleCtx, lifecycleCtx)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			logger.GetLogger().Errorf("StreamClient reconnect error, attempt=[%d] error=[%s]", attempt, err)
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+		logger.GetLogger().Infof("StreamClient reconnect success")
+		return
+	}
 }
 
 func (cli *StreamClient) GetHandler(stype, stopic string) (handler.IFrameHandler, error) {
@@ -578,16 +766,22 @@ func (cli *StreamClient) GetConnectionEndpoint(ctx context.Context) (*payload.Co
 func (cli *StreamClient) OnDisconnect(ctx context.Context, df *payload.DataFrame) (*payload.DataFrameResponse, error) {
 	logger.GetLogger().Debugf("StreamClient.OnDisconnect")
 
-	connection, err := cli.frameConnection(ctx)
-	if err != nil {
-		return nil, err
+	if ctx != nil {
+		if frame, ok := ctx.Value(connectionContextKey{}).(frameConnectionContext); ok {
+			if frame.client != cli {
+				return nil, errors.New("frame context belongs to another stream client")
+			}
+			return nil, nil
+		}
 	}
-	if connection != nil {
-		cli.closeConnection(connection)
-	} else {
-		cli.Close()
-	}
+	cli.Close()
 	return nil, nil
+}
+
+func (cli *StreamClient) closeOwnedConnection(conn *websocket.Conn) {
+	// Close only the connection that carried the disconnect frame. Its process
+	// loop decides whether it still owns the client state and should reconnect.
+	cli.closeConnection(conn)
 }
 
 func (cli *StreamClient) OnPing(ctx context.Context, df *payload.DataFrame) (*payload.DataFrameResponse, error) {
@@ -599,38 +793,32 @@ func (cli *StreamClient) OnPing(ctx context.Context, df *payload.DataFrame) (*pa
 
 // 返回正常数据包
 func (cli *StreamClient) SendDataFrameResponse(ctx context.Context, resp *payload.DataFrameResponse) error {
+	if ctx != nil {
+		if frame, ok := ctx.Value(connectionContextKey{}).(frameConnectionContext); ok {
+			if frame.client != cli {
+				return errors.New("frame context belongs to another stream client")
+			}
+			return cli.sendDataFrameResponse(frame.conn, resp)
+		}
+	}
+
+	cli.mutex.Lock()
+	conn := cli.conn
+	cli.mutex.Unlock()
+
+	return cli.sendDataFrameResponse(conn, resp)
+}
+
+func (cli *StreamClient) sendDataFrameResponse(conn *websocket.Conn, resp *payload.DataFrameResponse) error {
 	if resp == nil {
 		return errors.New("SendDataFrameResponseError_ResponseNil")
 	}
 
-	connection, err := cli.frameConnection(ctx)
-	if err != nil {
+	if err := cli.writeJSONToConnection(conn, resp); err != nil {
+		logger.GetLogger().Errorf("SendDataFrameResponse error, conn nil or write failed, error=[%s]", err)
 		return err
 	}
-	if connection == nil {
-		cli.mutex.Lock()
-		connection = cli.connection
-		cli.mutex.Unlock()
-	}
-	if connection == nil {
-		logger.GetLogger().Errorf("SendDataFrameResponse error, conn nil, maybe disconnected.")
-		return errors.New("disconnected")
-	}
-	return connection.writeJSON(resp)
-}
-
-func (cli *StreamClient) frameConnection(ctx context.Context) (*streamConnection, error) {
-	if ctx == nil {
-		return nil, nil
-	}
-	frame, exists := ctx.Value(frameConnectionContextKey{}).(frameConnectionContext)
-	if !exists {
-		return nil, nil
-	}
-	if frame.client != cli {
-		return nil, errors.New("frame context belongs to another stream client")
-	}
-	return frame.connection, nil
+	return nil
 }
 
 // 通用注册函数
@@ -674,4 +862,63 @@ func (cli *StreamClient) RegisterEventRouter(topic string, frameHandler handler.
 // 所有事件的注册函数
 func (cli *StreamClient) RegisterAllEventRouter(frameHandler handler.IFrameHandler) {
 	cli.RegisterRouter(utils.SubscriptionTypeKEvent, "*", frameHandler)
+}
+
+func (cli *StreamClient) connectionStateLocked(connected bool) (ConnectionState, func(ConnectionState)) {
+	cli.sequence++
+	return ConnectionState{Generation: cli.generation, Sequence: cli.sequence, Connected: connected}, cli.connectionStateHandler
+}
+
+func publishConnectionState(handler func(ConnectionState), state ConnectionState) {
+	if handler == nil {
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			logger.GetLogger().Errorf("connection state handler panicked")
+		}
+	}()
+	handler(state)
+}
+
+// 握手前复制 dialer，监听仅作用于本次连接，不修改全局默认拨号器。
+func dialWebSocketCancelable(ctx context.Context, original *websocket.Dialer, url string, headers http.Header) (*websocket.Conn, *http.Response, error) {
+	dialer := *original
+	// Gorilla 的 DialContext 在 TCP 建立后只设置截止时间，不会因调用方取消而中断握手读。
+	// 只在握手期间跟踪底层连接，交给读循环前必须先撤销监听。
+	var watchdog sync.WaitGroup
+	done := make(chan struct{})
+	defer func() { close(done); watchdog.Wait() }()
+	watch := func(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+		return func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			c, err := dial(dialCtx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			watchdog.Add(1)
+			go func() {
+				defer watchdog.Done()
+				select {
+				case <-ctx.Done():
+					_ = c.Close()
+				case <-done:
+				}
+			}()
+			return c, nil
+		}
+	}
+	dial := dialer.NetDialContext
+	if dial == nil {
+		if legacy := dialer.NetDial; legacy != nil {
+			dial = func(_ context.Context, network, address string) (net.Conn, error) { return legacy(network, address) }
+		} else {
+			dial = (&net.Dialer{}).DialContext
+		}
+	}
+	dialer.NetDialContext = watch(dial)
+	if dialer.NetDialTLSContext != nil {
+		dialer.NetDialTLSContext = watch(dialer.NetDialTLSContext)
+	}
+
+	return dialer.DialContext(ctx, url, headers)
 }

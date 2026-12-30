@@ -202,7 +202,8 @@ func TestConnectionStateStaleGenerationAndClientIsolation(t *testing.T) {
 	peerB := receivePeer(t, fixtureB)
 	receiveState(t, statesB, ConnectionState{Generation: 1, Sequence: 1, Connected: true})
 	a.mutex.Lock()
-	oldConnection := a.connection
+	oldConnection := a.conn
+	oldLifecycle := a.lifecycleCtx
 	a.mutex.Unlock()
 	if err := firstA.conn.WriteJSON(localFrame("local-noop", "old-frame")); err != nil {
 		t.Fatal(err)
@@ -234,10 +235,10 @@ func TestConnectionStateStaleGenerationAndClientIsolation(t *testing.T) {
 		t.Fatal("late response incorrectly used the current connection")
 	}
 	// 将已冻结的旧帧在换代后同步组装，确保内部 ACK 也不会发往新连接。
-	a.processDataFrame(oldConnection, localFrame("local-noop", "late-internal-ack").Encode())
+	a.processDataFrameForConnection(oldConnection, localFrame("local-noop", "late-internal-ack").Encode())
 	// 旧循环即使迟到请求重连，也不得关掉新连接或再次取票。
 	WithAutoReconnect(true)(a)
-	a.reconnect(oldConnection.generation)
+	a.reconnect(oldLifecycle)
 	for _, target := range []struct {
 		cli     *StreamClient
 		peer    *localStreamPeer
