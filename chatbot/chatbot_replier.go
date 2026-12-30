@@ -56,6 +56,8 @@ func (r *ChatbotReplier) ReplyMessage(ctx context.Context, sessionWebhook string
 	httpClient := &http.Client{
 		Transport: http.DefaultTransport,
 		Timeout:   5 * time.Second,
+		// 回复是一次外部投递，重定向不能隐式重发原消息。
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
 	resp, err := httpClient.Do(req)
