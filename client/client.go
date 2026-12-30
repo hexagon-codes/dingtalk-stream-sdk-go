@@ -55,7 +55,7 @@ type StreamClient struct {
 	sessionId              string
 	mutex                  sync.Mutex
 	writeMutex             sync.Mutex
-	startMutex             sync.Mutex
+	dialDone               chan struct{}
 	generation             uint64
 	sequence               uint64
 	connectionStateHandler func(ConnectionState)
@@ -115,24 +115,54 @@ func (cli *StreamClient) Start(ctx context.Context) error {
 }
 
 func (cli *StreamClient) start(ctx context.Context, expectedLifecycle context.Context) error {
-	cli.startMutex.Lock()
-	defer cli.startMutex.Unlock()
-
-	cli.mutex.Lock()
-	if cli.conn != nil {
-		cli.mutex.Unlock()
-		return nil
-	}
-	if expectedLifecycle == nil {
-		if cli.lifecycleCtx == nil || cli.lifecycleCtx.Err() != nil {
+	var lifecycleCtx context.Context
+	var done chan struct{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cli.mutex.Lock()
+		if cli.conn != nil {
+			cli.mutex.Unlock()
+			return nil
+		}
+		if expectedLifecycle != nil && (cli.lifecycleCtx != expectedLifecycle || expectedLifecycle.Err() != nil) {
+			cli.mutex.Unlock()
+			return context.Canceled
+		}
+		if pending := cli.dialDone; pending != nil {
+			cli.mutex.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-pending:
+				continue
+			}
+		}
+		if expectedLifecycle == nil && (cli.lifecycleCtx == nil || cli.lifecycleCtx.Err() != nil) {
 			cli.lifecycleCtx, cli.cancel = context.WithCancel(context.Background())
 		}
-	} else if cli.lifecycleCtx != expectedLifecycle || expectedLifecycle.Err() != nil {
+		lifecycleCtx = cli.lifecycleCtx
+		done = make(chan struct{})
+		cli.dialDone = done
 		cli.mutex.Unlock()
-		return context.Canceled
+		break
 	}
-	lifecycleCtx := cli.lifecycleCtx
-	cli.mutex.Unlock()
+	var connected *websocket.Conn
+	var keepAliveIdle time.Duration
+	var state ConnectionState
+	var notify func(ConnectionState)
+	defer func() {
+		cli.mutex.Lock()
+		cli.dialDone = nil
+		close(done)
+		cli.mutex.Unlock()
+		// 回调允许重入公开方法，所有建连互斥必须先释放。
+		if connected != nil {
+			publishConnectionState(notify, state)
+			go cli.processConnection(connected, keepAliveIdle)
+		}
+	}()
 
 	connectCtx, cancelConnect := contextWithLifecycle(ctx, lifecycleCtx)
 	defer cancelConnect()
@@ -189,17 +219,14 @@ func (cli *StreamClient) start(ctx context.Context, expectedLifecycle context.Co
 	}
 	cli.conn = conn
 	cli.generation++
-	state, notify := cli.connectionStateLocked(true)
+	state, notify = cli.connectionStateLocked(true)
 	cli.sessionId = endpoint.Ticket
-	keepAliveIdle := cli.keepAliveIdle
+	keepAliveIdle = cli.keepAliveIdle
+	connected = conn
 	generation := cli.generation
 	cli.mutex.Unlock()
 
 	logger.GetLogger().Infof("connect success, generation=[%d]", generation)
-	publishConnectionState(notify, state)
-
-	go cli.processConnection(conn, keepAliveIdle)
-
 	return nil
 }
 
@@ -625,6 +652,8 @@ func (cli *StreamClient) reconnect(lifecycleCtx context.Context) {
 }
 
 func (cli *StreamClient) GetHandler(stype, stopic string) (handler.IFrameHandler, error) {
+	cli.mutex.Lock()
+	defer cli.mutex.Unlock()
 	subs := cli.subscriptions[stype]
 	if subs == nil || subs[stopic] == nil {
 		return nil, errors.New("HandlerNotRegistedForTypeTopic_" + stype + "_" + stopic)
@@ -634,6 +663,12 @@ func (cli *StreamClient) GetHandler(stype, stopic string) (handler.IFrameHandler
 }
 
 func (cli *StreamClient) CheckConfigValid() error {
+	cli.mutex.Lock()
+	defer cli.mutex.Unlock()
+	return cli.checkConfigValidLocked()
+}
+
+func (cli *StreamClient) checkConfigValidLocked() error {
 	if err := cli.AppCredential.Valid(); err != nil {
 		return err
 	}
@@ -666,7 +701,9 @@ func (cli *StreamClient) CheckConfigValid() error {
 }
 
 func (cli *StreamClient) GetConnectionEndpoint(ctx context.Context) (*payload.ConnectionEndpointResponse, error) {
-	if err := cli.CheckConfigValid(); err != nil {
+	cli.mutex.Lock()
+	if err := cli.checkConfigValidLocked(); err != nil {
+		cli.mutex.Unlock()
 		return nil, err
 	}
 
@@ -689,6 +726,7 @@ func (cli *StreamClient) GetConnectionEndpoint(ctx context.Context) (*payload.Co
 			})
 		}
 	}
+	cli.mutex.Unlock()
 
 	requestJsonBody, _ := json.Marshal(requestModel)
 
@@ -726,9 +764,7 @@ func (cli *StreamClient) GetConnectionEndpoint(ctx context.Context) (*payload.Co
 		Timeout:   5 * time.Second, //设置超时，包含connection时间、任意重定向时间、读取response body时间
 	}
 
-	logger.GetLogger().Debugf("[wire] [http] local => remote:\n%s %s %s\nHost: %s\n%s\n\n%s",
-		req.Method, req.URL.RequestURI(), req.Proto, req.Host,
-		utils.DumpHeaders(req.Header), requestJsonBody)
+	logger.GetLogger().Debugf("[wire] connection endpoint request, subscriptions=%d", len(requestModel.Subscriptions))
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -746,9 +782,7 @@ func (cli *StreamClient) GetConnectionEndpoint(ctx context.Context) (*payload.Co
 	if closeErr != nil {
 		return nil, closeErr
 	}
-	logger.GetLogger().Debugf("[wire] [http] remote => localhost:\n%s %s\n%s\n\n%s",
-		resp.Proto, resp.Status,
-		utils.DumpHeaders(resp.Header), responseJsonBody)
+	logger.GetLogger().Debugf("[wire] connection endpoint response, status=%d", resp.StatusCode)
 
 	endpoint := &payload.ConnectionEndpointResponse{}
 
@@ -823,6 +857,8 @@ func (cli *StreamClient) sendDataFrameResponse(conn *websocket.Conn, resp *paylo
 
 // 通用注册函数
 func (cli *StreamClient) RegisterRouter(stype, stopic string, frameHandler handler.IFrameHandler) {
+	cli.mutex.Lock()
+	defer cli.mutex.Unlock()
 	if cli.subscriptions == nil {
 		cli.subscriptions = make(map[string]map[string]handler.IFrameHandler)
 	}
