@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -65,7 +67,23 @@ func (r *ChatbotReplier) ReplyMessage(ctx context.Context, sessionWebhook string
 		return utils.ErrorFromHttpResponseBody(resp)
 	}
 
-	// 平台已确认成功，关闭连接的结果不能使调用方重复投递。
-	_ = resp.Body.Close()
+	// HTTP 成功不代表业务接收。兼容旧的空成功响应，不因读取失败自动重发。
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("chatbot reply outcome unknown: %w", err)
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	var ack struct {
+		Code json.Number `json:"errcode"`
+	}
+	if err := json.Unmarshal(body, &ack); err != nil || ack.Code == "" {
+		return fmt.Errorf("chatbot reply outcome unknown: invalid acknowledgement")
+	}
+	if ack.Code != "0" {
+		return fmt.Errorf("chatbot reply rejected: errcode=%s", ack.Code)
+	}
 	return nil
 }
