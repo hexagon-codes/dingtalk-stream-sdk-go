@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/open-dingtalk/dingtalk-stream-sdk-go/payload"
@@ -45,8 +46,13 @@ func (h *DefaultPluginFrameHandler) OnEventReceived(ctx context.Context, df *pay
 	if err != nil {
 		return nil, err
 	}
-	result.StatusLine.Code = 200
-	result.StatusLine.Reason = "OK"
+	if result == nil {
+		return nil, errors.New("plugin handler returned no response")
+	}
+	if result.StatusLine.Code == 0 {
+		result.StatusLine.Code = 200
+		result.StatusLine.Reason = "OK"
+	}
 	callbackResponse := &CallbackResponse{Response: result}
 	frameResp := payload.NewSuccessDataFrameResponse()
 	if err = frameResp.SetJson(callbackResponse); err != nil {

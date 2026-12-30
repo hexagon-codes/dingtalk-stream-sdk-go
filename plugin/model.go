@@ -26,15 +26,7 @@ type GraphResponse struct {
 
 // 用于将数据转换成插件的请求参数
 func (req *GraphRequest) ParseRequest(pluginRequest interface{}) error {
-	data, err := json.Marshal(req.Body)
-	if err != nil {
-		return err
-	}
-	err = json.Unmarshal(data, pluginRequest)
-	if err != nil {
-		return err
-	}
-	return nil
+	return json.Unmarshal([]byte(req.Body), pluginRequest)
 }
 
 type PluginResponse struct {

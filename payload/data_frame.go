@@ -109,7 +109,9 @@ func (r *DataFrameResponse) SetHeader(key, value string) {
 	if r == nil {
 		return
 	}
-
+	if r.Headers == nil {
+		r.Headers = make(DataFrameHeader)
+	}
 	r.Headers.Set(key, value)
 }
 
